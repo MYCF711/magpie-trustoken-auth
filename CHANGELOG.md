@@ -1,3 +1,27 @@
+## 0.4.13 — 2026-12-04
+
+**fix(local)：macOS 上「本机登录」与「每日任务」补齐（issue #37）**
+
+- 现场：macOS (Apple Silicon) + AiPy Pro 2.2.0 上，客户端明明登录着，magpie 里「爱派 AiPy」一直
+  `not signed in`、「本机登录（读取 AiPy 会话）」读不到登录态、每日任务也从不创建 —— **一句报错都没有**。
+- 根因：本机这条路只有 Windows 实现，三处非 Windows 直接短路：`aipyDbPath()` 只认 `%APPDATA%` /
+  `%USERPROFILE%`（macOS 返回空串 ⇒ 三个读数据库的函数全读不到）、`findAipyPort()` 开头 `if (!isWin) return null`、
+  `ensureAipyTasks()` 开头 `if (!isWin) return {…跳过}`。`copyText()` 同样只有 win32 分支，macOS 上
+  「复制邀请码 / 复制登录网址」也是静默失败。
+- 现在：`aipyDbPath(platform, env, home)` —— macOS 走 `~/Library/Application Support/aipy-pro/aipy`，
+  Windows 原逻辑不变，其余平台返回空串；新增 `aipyLocalSupported()` 一处定义「哪些平台有客户端」，
+  `findAipyPort` / `ensureAipyTasks` 都问它，**代码里不再有 `if (!isWin)`**（Linux 上现在会说
+  「当前平台没有 AiPy Pro 客户端」，而不是「非 Windows」）。
+- macOS 找端口：`pgrep -f "AiPy Pro.app/Contents/MacOS/AiPy Pro"` + `lsof -nP -iTCP -sTCP:LISTEN -a -p <pid>`，
+  一律 `execFileSync` + argv 数组（路径里有空格，拼 shell 字符串会在空格处被切断）；解析只认
+  `127.0.0.1:<port> (LISTEN)`，IPv6 与 `*` 监听不算；拿到端口仍要 `/` 回 `Greetings from AiPy` 才认，不靠端口号猜。
+- 剪贴板补 `pbcopy`（macOS）与 `wl-copy` / `xclip` / `xsel`（Linux），文本走 **stdin** 不拼 shell（登录网址里带 `&`）。
+- 测试 +13（`tests/darwin-local.test.mjs`，共 121 通过）：三条路径分支、平台判据、源码锁（不许再有 `if (!isWin)`，
+  变异验证过改回去立刻红）、`macLocalPorts` 真实 lsof 解析与 argv 形状、未命中不抛、`winLocalPorts` Windows 回归锁、剪贴板三平台。
+- **如实记的负结果**：本机是 Windows，没有 macOS 真机 —— SQLite 读取、`pgrep`+`lsof` 的实际输出、
+  `createTask` 的往返都只能在 macOS 上得出结论。这次做的是把平台判断变成任何平台都能断言的纯函数，
+  并按 issue 给出的真实路径 / 进程形状钉测试；**端到端仍需 macOS 用户复验一次**。
+
 ## 0.4.12 — 2026-12-04
 
 **fix(status)：参数类 400 不再被译成 502（issue #35）—— 只有渠道真的挂了才是 502**

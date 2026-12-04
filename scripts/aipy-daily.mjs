@@ -6,6 +6,7 @@
 //   node scripts/aipy-daily.mjs --dry-run   只看当前进度，不创建任务
 //
 // 依赖：AiPy Pro 正在运行（Windows），本机有 %APPDATA%\aipy-pro\aipy。
+//       macOS 同一条路：~/Library/Application Support/aipy-pro/aipy（0.4.13 起，issue #37）。
 // 原理：trustoken 的 daily_ai_5「完成 5 次 AI 任务」= AiPy Pro 里 5 个任务（会话）。
 // 实测 2026-10-29：每创建并执行一个任务，progress +1（3→4→5）。
 
@@ -45,7 +46,7 @@ async function api(path, token, uid, method = "GET", body) {
 async function main() {
   const dryRun = process.argv.includes("--dry-run")
   const db = aipyDbPath()
-  if (!db) throw new Error("找不到 %APPDATA%")
+  if (!db) throw new Error("当前平台没有 AiPy Pro 客户端（只有 Windows / macOS 有）")
   log(`AiPy DB: ${db}`)
 
   const tok = await readTrustokenToken()

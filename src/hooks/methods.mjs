@@ -41,12 +41,37 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // 官方下载页（跟着厂商最新版走，不写死任何安装包直链）
 const CLIENT_DOWNLOAD_URL = "https://www.aipyaipy.com/"
 
+/**
+ * 把文本写进系统剪贴板（尽力而为，失败一律吞掉）。
+ *
+ * 三个平台各一条官方命令：Windows `Set-Clipboard`、macOS `pbcopy`、Linux `xclip`/`wl-copy`。
+ * 以前只有 win32 分支 —— macOS 上「复制邀请码」「没起浏览器时复制登录网址」全是静默失败
+ * （issue #37 顺带指出的那处）。传参一律走 argv 或 stdin，不拼进 shell 字符串：
+ * 登录网址里带 `&`，拼字符串会被 shell 拆开。
+ */
 function copyText(text) {
-  try {
-    if (process.platform === "win32") {
-      execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Set-Clipboard -Value '${String(text).replace(/'/g, "''")}'`], { timeout: 5000, windowsHide: true })
+  const value = String(text)
+  const tryRun = (cmd, args, opts = {}) => {
+    try {
+      execFileSync(cmd, args, { timeout: 5000, windowsHide: true, ...opts })
+      return true
+    } catch {
+      return false
     }
-  } catch {}
+  }
+  if (process.platform === "win32") {
+    // PowerShell 的 Set-Clipboard 没有 stdin 形态，只能内联；单引号里''转义已足够
+    tryRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Set-Clipboard -Value '${value.replace(/'/g, "''")}'`])
+    return
+  }
+  if (process.platform === "darwin") {
+    tryRun("pbcopy", [], { input: value })
+    return
+  }
+  // Linux：Wayland 优先 wl-copy，X11 用 xclip / xsel
+  if (tryRun("wl-copy", [], { input: value })) return
+  if (tryRun("xclip", ["-selection", "clipboard"], { input: value })) return
+  tryRun("xsel", ["--clipboard", "--input"], { input: value })
 }
 
 function maskPhone(p) {

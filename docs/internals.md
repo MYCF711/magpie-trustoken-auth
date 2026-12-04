@@ -567,3 +567,61 @@ shim 在 `%USERPROFILE%\scoop\shims\chromium.exe`）和 Edge，弹窗注册却�
   否则只能改用「本机登录（读取 AiPy 会话）」。
 - **不是默认路径**：能起受控窗口时仍然走弹窗（那样才有 cookie）；回退只在启动失败时触发。
 - 判据：`tests/browser-fallback.test.mjs` 4 条（url 非空 + opened:false + 剪贴板 + instructions、能启动时 opened:true、剪贴板抛错不崩、空输入明确引导）。
+
+## 15. 0.4.13：macOS 上「本机登录」与「每日任务」补齐（2026-12-04，issue #37）
+
+### 15.1 现场
+
+macOS (Apple Silicon) + AiPy Pro 2.2.0 + magpie 0.1.5626 + 插件 0.4.11：客户端已登录，
+magpie 里「爱派 AiPy」一直 `not signed in`，「本机登录（读取 AiPy 会话）」读不到登录态，
+每日任务（`daily_ai_5`）也从不创建 —— **三处都没有任何报错，只是一直不生效**。
+
+### 15.2 根因：三处只有 Windows 实现，非 Windows 直接短路
+
+| 位置 | 旧写法 | 后果 |
+|---|---|---|
+| `aipyDbPath()` | 只认 `%APPDATA%` / `%USERPROFILE%` | macOS 上返回空串 ⇒ `readTrustokenToken()` / `readAipyApiKey()` / `readAipyProfile()` 全部读不到数据库 ⇒ 本机登录失败 |
+| `findAipyPort()` | 开头 `if (!isWin) return null` | 永远找不到端口 ⇒ 永远建不了任务 |
+| `ensureAipyTasks()` | 开头 `if (!isWin) return {…跳过}` | 静默跳过，理由只有一句「非 Windows」 |
+| `copyText()`（`hooks/methods.mjs`） | 只有 `win32` 分支写剪贴板 | macOS 上「复制邀请码」「没起浏览器时复制登录网址」全部静默失败 |
+
+### 15.3 macOS 上的实际数据（issue #37 实测原件）
+
+```text
+~/Library/Application Support/aipy-pro/aipy          ← SQLite，表结构与 Windows 相同
+  meta:    trustoken-token / trustoken-profile / trustoken-key / trustoken-models
+  setting: category='api', field='key'               ← 本地 HTTP API 的 Bearer key
+
+$ pgrep -f "AiPy Pro.app/Contents/MacOS/AiPy Pro"
+18434
+$ lsof -nP -iTCP -sTCP:LISTEN -a -p 18434
+AiPy Pro 18434 ssss 40u IPv4 … TCP 127.0.0.1:41970 (LISTEN)
+$ curl -H "Authorization: Bearer <key>" http://127.0.0.1:41970/
+Greetings from AiPy Pro 2.2.0!
+```
+
+### 15.4 改法
+
+- `aipyDbPath(platform, env, home)` 收成纯函数（测试可在 Windows CI 上判 darwin 分支）：
+  `darwin` → `~/Library/Application Support/aipy-pro/aipy`；`win32` → 原逻辑；其余返回 `""`。
+- `aipyLocalSupported(platform)` 一处定义「哪些平台有客户端」，`findAipyPort` / `ensureAipyTasks` 都问它，
+  **不再出现 `!isWin` 短路**（Linux 上现在会说「当前平台没有 AiPy Pro 客户端」，而不是一句「非 Windows」）。
+- `findAipyPort` 拆成 `winLocalPorts()` / `macLocalPorts()` 两段，后半「问候语认服务」的判据共用
+  —— 仍**不靠端口号猜**，`/` 不返回 `Greetings from AiPy` 就不认。
+- macOS 侧 `pgrep -f` / `lsof` 一律走 `execFileSync` + **argv 数组**：进程路径里有空格
+  （`AiPy Pro.app`），拼 shell 字符串会在空格处被切断，一个都匹配不到。
+- `copyText()` 补 `pbcopy`（macOS）与 `wl-copy` / `xclip` / `xsel`（Linux），文本走 **stdin** 不拼 shell
+  —— 登录网址里带 `&`。
+
+### 15.5 判据与如实记的负结果
+
+`tests/darwin-local.test.mjs` 13 条：三条路径分支（含「macOS 不看 APPDATA/USERPROFILE」与「Linux 返回空串」）、
+平台判据、源码锁（不许再出现 `if (!isWin)`；**变异验证过**：把它改回去这条测试立刻变红）、
+`pgrep`/`lsof` 必须 argv 形式、`macLocalPorts` 对真实 lsof 输出的解析（去重 / 只认 `127.0.0.1` 的 LISTEN /
+IPv6 与 `*` 不算）、两者未命中时不抛、**`winLocalPorts` 的 Windows 端口解析回归锁**、剪贴板三平台各一条。
+`node --test` 121 通过。
+
+**没有 macOS 真机可验**（本机是 Windows）：SQLite 读取、`pgrep`+`lsof` 的实际输出、`createTask` 的往返
+都只能在 macOS 上跑出结论。这里做的是把「平台判断」变成可在任何平台断言的纯函数，
+并把 macOS 的真实路径与进程形状按 issue 提供的原件钉进测试；**端到端仍需 macOS 用户复验一次**。
+
