@@ -7,16 +7,38 @@
 //   · 用 aipyapp 的 Python API 直接跑任务不算 —— 必须是 AiPy Pro 客户端创建的任务
 //
 // 这里只做三件事：找端口、读 key、创建任务。找不到就安静地返回 null，让调用方降级。
+//
+// 平台（issue #37，2026-12-04 实测 macOS 补上）：
+//   · Windows：SQLite 在 `%APPDATA%\aipy-pro\aipy`，进程名 `AiPyPro.exe`，端口用 tasklist + netstat 找
+//   · macOS：SQLite 在 `~/Library/Application Support/aipy-pro/aipy`，进程是
+//     `AiPy Pro.app/Contents/MacOS/AiPy Pro`，端口用 pgrep + lsof 找
+//   · Linux：官方没有 Linux 客户端 ⇒ 明确返回 null / 跳过，不假装试过
 
-import { execSync } from "node:child_process"
+import { execFileSync, execSync } from "node:child_process"
 import { existsSync } from "node:fs"
+import { homedir } from "node:os"
 import path from "node:path"
 
-const isWin = process.platform === "win32"
+/** macOS 上 AiPy Pro 的可执行文件相对路径（pgrep -f 与报错文案共用） */
+export const AIPY_MAC_BINARY = "AiPy Pro.app/Contents/MacOS/AiPy Pro"
 
-/** AiPy Pro 的 SQLite：%APPDATA%\aipy-pro\aipy */
-export function aipyDbPath() {
-  const base = process.env.APPDATA || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, "AppData", "Roaming") : "")
+/** 有本机客户端可用的平台 */
+export function aipyLocalSupported(platform = process.platform) {
+  return platform === "win32" || platform === "darwin"
+}
+
+/**
+ * AiPy Pro 的 SQLite 路径；该平台没有客户端时返回空串。
+ *
+ * Windows：`%APPDATA%\aipy-pro\aipy`（`%APPDATA%` 缺省退到 `%USERPROFILE%\AppData\Roaming`）
+ * macOS：  `~/Library/Application Support/aipy-pro/aipy`
+ */
+export function aipyDbPath(platform = process.platform, env = process.env, home = homedir()) {
+  if (platform === "darwin") {
+    return path.join(home, "Library", "Application Support", "aipy-pro", "aipy")
+  }
+  if (platform !== "win32") return ""
+  const base = env.APPDATA || (env.USERPROFILE ? path.join(env.USERPROFILE, "AppData", "Roaming") : "")
   return base ? path.join(base, "aipy-pro", "aipy") : ""
 }
 
@@ -106,31 +128,16 @@ export function sameAipyAccount(profile, uid) {
   return String(profile.id) === String(uid)
 }
 
-/** 找 AiPyPro.exe 在 127.0.0.1 上监听的 API 端口（Windows） */
+/** 找 AiPy Pro 在 127.0.0.1 上监听的 API 端口（Windows / macOS） */
 export async function findAipyPort(apiKey) {
-  if (!isWin) return null
+  if (!aipyLocalSupported()) return null
   try {
-    const tasks = execSync('tasklist /FI "IMAGENAME eq AiPyPro.exe" /FO CSV /NH', {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 5000,
-    })
-    const pids = new Set()
-    for (const line of tasks.split(/\r?\n/)) {
-      const m = line.match(/"AiPyPro\.exe","(\d+)"/i)
-      if (m) pids.add(m[1])
-    }
-    if (!pids.size) return null
-
-    const net = execSync("netstat -ano -p tcp", { encoding: "utf8", windowsHide: true, timeout: 5000 })
-    const ports = []
-    for (const line of net.split(/\r?\n/)) {
-      const m = line.match(/^\s*TCP\s+127\.0\.0\.1:(\d+)\s+\S+\s+LISTENING\s+(\d+)/i)
-      if (m && pids.has(m[2])) ports.push(Number(m[1]))
-    }
+    const ports = process.platform === "darwin" ? macLocalPorts() : winLocalPorts()
+    if (!ports.length) return null
 
     // AiPy 同时开多个本地服务（character / sandbox / …）。
     // 真正的任务 API 是 qN server：带正确 key 访问 / 会回 "Greetings from AiPy Pro x.y.z!"。
+    // 认不出"谁在说话"就宁可不返回 —— 靠猜端口往别人服务上 POST 是更坏的结果。
     for (const port of ports) {
       try {
         const res = await fetch(`http://127.0.0.1:${port}/`, {
@@ -145,6 +152,61 @@ export async function findAipyPort(apiKey) {
   } catch {
     return null
   }
+}
+
+/** Windows：tasklist 认进程名，netstat 拿它监听的 127.0.0.1 端口 */
+export function winLocalPorts(run = execSync) {
+  const tasks = run('tasklist /FI "IMAGENAME eq AiPyPro.exe" /FO CSV /NH', {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 5000,
+  })
+  const pids = new Set()
+  for (const line of tasks.split(/\r?\n/)) {
+    const m = line.match(/"AiPyPro\.exe","(\d+)"/i)
+    if (m) pids.add(m[1])
+  }
+  if (!pids.size) return []
+
+  const net = run("netstat -ano -p tcp", { encoding: "utf8", windowsHide: true, timeout: 5000 })
+  const ports = []
+  for (const line of net.split(/\r?\n/)) {
+    const m = line.match(/^\s*TCP\s+127\.0\.0\.1:(\d+)\s+\S+\s+LISTENING\s+(\d+)/i)
+    if (m && pids.has(m[2])) ports.push(Number(m[1]))
+  }
+  return ports
+}
+
+/**
+ * macOS：pgrep -f 认 app bundle 里的可执行文件，lsof 拿它监听的 127.0.0.1 端口。
+ *
+ * 两个都走 argv 数组，不拼 shell 字符串 —— 进程路径里带空格（`AiPy Pro.app`），
+ * 拼字符串就会在空格处被切断，pgrep 一个都匹配不到。
+ * pgrep / lsof 没命中时退出码是 1，execFileSync 会抛，这里按"没找到"处理。
+ */
+export function macLocalPorts(run = execFileSync) {
+  const opts = { encoding: "utf8", timeout: 5000 }
+  let out = ""
+  try {
+    out = run("pgrep", ["-f", AIPY_MAC_BINARY], opts)
+  } catch {
+    return []
+  }
+  const pids = out
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter((s) => /^\d+$/.test(s))
+  if (!pids.length) return []
+
+  let net = ""
+  try {
+    net = run("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", ...pids.flatMap((p) => ["-p", p])], opts)
+  } catch {
+    return [] // lsof 对没有监听 socket 的进程返回 1 —— 那就是没有
+  }
+  const ports = new Set()
+  for (const m of net.matchAll(/127\.0\.0\.1:(\d+)\s+\(LISTEN\)/g)) ports.add(Number(m[1]))
+  return [...ports]
 }
 
 /** 调 AiPy 本地 API：POST /api/aipy/createTask，body 是参数数组 */
@@ -175,13 +237,13 @@ export async function createAipyTask({ port, apiKey, title, instruction, model }
  */
 export async function ensureAipyTasks({ n, model = "qwen3.8-flash", title = "每日任务", instruction = "只回复 OK 两个字，不要做别的事" }) {
   if (!n || n <= 0) return { created: 0, reason: "不需要创建" }
-  if (!isWin) return { created: 0, reason: "非 Windows，跳过本机 AiPy 任务" }
+  if (!aipyLocalSupported()) return { created: 0, reason: "当前平台没有 AiPy Pro 客户端（只有 Windows / macOS 有）" }
 
   const apiKey = await readAipyApiKey()
   if (!apiKey) return { created: 0, reason: "没读到 AiPy 本地 API key（AiPy 未首次启动？）" }
 
   const port = await findAipyPort(apiKey)
-  if (!port) return { created: 0, reason: "没找到 AiPyPro.exe 的任务 API 端口（AiPy 没在运行？）" }
+  if (!port) return { created: 0, reason: "没找到 AiPy Pro 的任务 API 端口（客户端没在运行？）" }
 
   let created = 0
   const ids = []

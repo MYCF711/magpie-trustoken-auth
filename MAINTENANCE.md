@@ -11,7 +11,7 @@
 |---|---|
 | 仓库 | `magpie-trustoken-auth` |
 | 包内 name | `Trustoken`（npm：`magpie-trustoken-auth`） |
-| 当前版本 | `0.4.12`（issue #35 的修复，在 `fix/channel-inner-400-shape` 分支，PR 见 GitHub） |
+| 当前版本 | `0.4.13`（issue #37 的修复：macOS 本机登录 / 每日任务，在 `fix/darwin-aipy-local` 分支） |
 | 承载供应商 | 爱派 AiPy（显示名；provider id `trustoken`，npm 包名 `magpie-trustoken-auth`） |
 | 上游门户 | `api.trustoken.cn` |
 | 现状负责人 | `trustoken-400` 专员（2026-10-30） |
@@ -19,13 +19,14 @@
 ## 二、当前状态（2026-12-04）
 
 ```
-main                        3819104  merge: 0.4.11（2026-11-28）
-fix/channel-inner-400-shape 本次修复：参数类 400 不再译成 502（issue #35）
+main                 b9b65a7  merge PR #36（0.4.12：参数类 400 不再译成 502）
+fix/darwin-aipy-local 本次修复：macOS 本机登录 / 每日任务 / 剪贴板（issue #37）
 ```
 
-**0.4.2 的翻译层还在，只改了「渠道回 4xx」那一档**：`bad response status code N` 里的 N 是渠道自己的状态码，
-5xx/认不出/无可用渠道 → 502；4xx（除 401/403/404/429）→ 先原样重问一次，仍 4xx 就原样放行。
-论证与负结果见 `docs/internals.md` §10.5、坑 26、CHANGELOG 0.4.12。
+- 0.4.12（已合并）：`bad response status code N` 按 N 分档，4xx 先原样重问一次再放行。见 §10.5、坑 26。
+- 0.4.13（本分支）：本机这条路按平台分三条（win32/darwin），macOS 走
+  `~/Library/Application Support/aipy-pro/aipy` + `pgrep`/`lsof`；剪贴板补 `pbcopy`/`wl-copy`。
+  见 §15、坑 37。**本机无 macOS，端到端待 macOS 用户复验。**
 
 ## 三、这一版做了什么
 
