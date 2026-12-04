@@ -11,20 +11,21 @@
 |---|---|
 | 仓库 | `magpie-trustoken-auth` |
 | 包内 name | `Trustoken`（npm：`magpie-trustoken-auth`） |
-| 当前版本 | `0.3.2`（在 `fix/error-classify` 分支，未合并到 main） |
+| 当前版本 | `0.4.12`（issue #35 的修复，在 `fix/channel-inner-400-shape` 分支，PR 见 GitHub） |
 | 承载供应商 | 爱派 AiPy（显示名；provider id `trustoken`，npm 包名 `magpie-trustoken-auth`） |
 | 上游门户 | `api.trustoken.cn` |
 | 现状负责人 | `trustoken-400` 专员（2026-10-30） |
 
-## 二、当前状态（2026-10-30 17:xx）
+## 二、当前状态（2026-12-04）
 
 ```
-main              7d301f8 ci: require pull request checks before release (#1)
-fix/error-classify 552fc29 feat(0.3.2): 上游 400/422 按语义翻译…
-PR #2             OPEN / rules pass / MERGEABLE / 未合并
+main                        3819104  merge: 0.4.11（2026-11-28）
+fix/channel-inner-400-shape 本次修复：参数类 400 不再译成 502（issue #35）
 ```
 
-**已合并进分支、已推、已提 PR，等你（Lead）决定合并与发版。**
+**0.4.2 的翻译层还在，只改了「渠道回 4xx」那一档**：`bad response status code N` 里的 N 是渠道自己的状态码，
+5xx/认不出/无可用渠道 → 502；4xx（除 401/403/404/429）→ 先原样重问一次，仍 4xx 就原样放行。
+论证与负结果见 `docs/internals.md` §10.5、坑 26、CHANGELOG 0.4.12。
 
 ## 三、这一版做了什么
 
@@ -37,7 +38,8 @@ PR #2             OPEN / rules pass / MERGEABLE / 未合并
 | 上游 400/422 内容 | 翻成 | magpie 后果 |
 |---|---|---|
 | 钱（灵石/积分/余额/额度/欠费/充值） | **402** | 换号 + 该号按「没钱」休息 30 分钟 |
-| 渠道坏（`bad response status code` / 无可用渠道 / 上游错误） | **502** | 换号 + 1 分钟起步 backoff（**不冤枉成欠费**） |
+| 渠道**自己挂了**（`bad response status code 5xx` / 无可用渠道 / 上游错误） | **502** | 换号 + 1 分钟起步 backoff（**不冤枉成欠费**） |
+| 渠道**当场拒了这条请求**（`bad response status code 4xx`，issue #35） | **重问一次后原样** | 不休息、不再挨个号试，agent 看到上游原文（§10.5） |
 | 模型不存在/未开通/无权 | **404** | 换号；**绝不 401**（401 = 登录失效，整号被停） |
 | 自己明说「每分钟 / too many requests」 | **429** | 换号 + 按限流退队尾 |
 | 上下文过长 / `invalid_text_request` / 其它 | **原样** | 该压缩就压缩，该报错就报错 |

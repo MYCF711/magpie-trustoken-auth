@@ -37,11 +37,25 @@
 //       magpie：retryable 无条件 true，`failure()` 落 failCredit ⇒ 把这个号按「没钱」休息 30 分钟，
 //       去问同 provider 的下一个账号或组里的下一个成员。钱确实没了，换号才有意义。
 //
-//   上游渠道自己坏了（new-api 的 `bad response status code` / 无可用渠道 / 上游错误）
+//   上游渠道自己坏了（`无可用渠道` / `上游错误` / `bad response status code 5xx`）
 //     → 502 Bad Gateway
 //       magpie：retryable 无条件 true（status >= 500），`failure()` 落 failOther
 //       ⇒ 换号重试，而这个号只进 1 分钟起步的 backoff，**不会**被冤枉成欠费或限流。
-//       这一档正是主人这次遇到的 400（`bad response status code`）。
+//
+//   上游渠道把**这条请求**退了（`bad response status code 4xx`）
+//     → 原样放行（**不再**改成 502）
+//       `bad response status code N` 里的 N 是**渠道自己**回的状态码（new-api 转发非 200 时照抄的那个数）：
+//         N ≥ 5xx            → 渠道挂了，上面那一档，502 换号；
+//         N = 401/403        → 那一路渠道的凭据/授权坏了，也算渠道的错，502 换号（绝不发 401，见 AGENTS 坑 6）；
+//         N = 429            → 那一路限流，翻译成 429；
+//         N = 404            → 那一路没有这个模型，翻译成 404；
+//         N = 400/422/其它 4xx → **渠道读懂了请求，但拒了它** —— 这是请求侧的事（issue #35：
+//                               kimi 某一路把 max_tokens 卡在 65536，报错长得跟「渠道坏了」一模一样）。
+//       译成 502 的后果（0.4.11 实测，issue #35）：`failure()` 落 failOther ⇒ 这个号和这个模型进
+//       backoff，同一条请求被依次打到组里每个号、每个号都休息一遍，agent 还看不到真实错因。
+//       所以这一档不 502：先把**同一条请求再问一次**（一次，仅一次 —— 渠道若只是抖了一下，
+//       第二次大概率落到另一条路上就过了；这一发比 magpie 拿 N 个号挨个试更省），
+//       第二次还是 4xx，就把上游原文原样交给 agent —— 不休息、不再无效换号、错因可见。
 //
 //   模型这一路不服务（模型不存在 / 未开通 / 无权使用）
 //     → 404。**绝不写 401** —— 401 会被 magpie 当登录失效，整个账号被停（本仓库 AGENTS 坑 6）。
@@ -52,12 +66,14 @@
 //   其它 400/422 → 原样放行。真正的请求格式错误（`invalid_text_request`、schema 不合法、
 //   上下文过长）换号也没用，让 magpie 到处换号只会浪费别的账号。
 //
-// ⚠ 三条不能碰的（都实测过）：
+// ⚠ 四条不能碰的（都实测过）：
 //   · 只读 400/422 的响应体。其它状态码一律不读 —— 200 是 SSE 干流，读一下就废了。
 //   · 429 / 408 / 401 / 403 / 404 / 5xx 不动：它们本来就按各自语义可重试。
 //   · 上下文过长（`context_length_exceeded` / 提示词太长 / 上下文超长）不动：
 //     magpie 要把它当作「这个请求太长」告诉 agent 去压缩上下文；当成渠道错误去换号只会
 //     在别的账号上同样失败，还把「该压缩」的信号弄丢。
+//   · 「再问一次」只在 400/422 且判据是「渠道回了 4xx」时发生，一次，而且 body 必须是
+//     可重放的类型（字符串 / Uint8Array）；ReadableStream 送出去的 body 重放不了就不重发。
 
 /** 一行判据：这条文案是不是「账户没钱了」（而不是请求本身有问题） */
 const MONEY =
@@ -91,6 +107,38 @@ export function isChannelDown(text) {
   return CHANNEL_DOWN.test(String(text ?? ""))
 }
 
+/**
+ * new-api 在 `bad response status code N` 里照抄的**渠道自己的状态码**（读不出来返回 0）。
+ *
+ * 这个数字是「渠道那一侧到底怎么了」唯一的线索：5xx 是渠道挂了，4xx 是渠道拒了这条请求。
+ * 两者都长得像「渠道坏了」，而 magpie 只认状态码 —— 所以必须先把这个数抠出来再决定翻成几。
+ */
+const INNER_STATUS = /bad[_ ]response[_ ]status[_ ]code\s*[:=]?\s*(\d{3})\b/i
+
+export function innerChannelStatus(text) {
+  const m = INNER_STATUS.exec(String(text ?? ""))
+  if (!m) return 0
+  const n = Number(m[1])
+  return n >= 400 && n <= 599 ? n : 0
+}
+
+/**
+ * 这条错误是不是「渠道拒了**这条请求**」—— 也就是 new-api 包装了一次 4xx。
+ *
+ * 判成 true 时既不该休息账号，也不该把同一条请求打到组里每个号上：先重问一次，
+ * 还不行就把上游原文交给 agent。401/403/404/429 各有各的语义（凭据坏 / 那一路没模型 / 限流），
+ * 不归这一档，仍按原来的翻译走。
+ */
+export function relayRefusedRequest(text) {
+  const t = String(text ?? "")
+  if (!CHANNEL_DOWN.test(t)) return false
+  if (TOO_LONG.test(t) || MONEY.test(t) || MODEL_UNSERVED.test(t) || RATE_LIMIT.test(t)) return false
+  const inner = innerChannelStatus(t)
+  if (!inner) return false
+  if (inner === 401 || inner === 403 || inner === 404 || inner === 429) return false
+  return inner >= 400 && inner < 500
+}
+
 /** 这条错误文案是不是「模型这一路不服务」 */
 export function isModelUnserved(text) {
   return MODEL_UNSERVED.test(String(text ?? ""))
@@ -113,7 +161,20 @@ export function classifyRefusal(status, text) {
   // 然后是钱（渠道错误里若混着厂商的「余额不足」，那是真没钱），再是渠道、模型、限流。
   if (TOO_LONG.test(t)) return 0
   if (MONEY.test(t)) return 402
-  if (CHANNEL_DOWN.test(t)) return 502
+  if (CHANNEL_DOWN.test(t)) {
+    const inner = innerChannelStatus(t)
+    // 认不出渠道自己的状态码（`无可用渠道` / `上游错误` 这类没带数字的）→ 仍按渠道故障算。
+    if (!inner) return 502
+    if (inner === 401 || inner === 403) return 502 // 那一路凭据坏了：换号有用，且绝不发 401
+    if (inner === 429) return 429
+    if (inner === 404) return 404
+    if (inner >= 500) return 502
+    // 400/422/其它 4xx：渠道拒的是**这条请求**，不是它自己挂了 —— 见顶部 issue #35 那段。
+    // 文案里另有明确语义（模型不存在 / 明说限流）时仍按那一档走，其余原样放行。
+    if (MODEL_UNSERVED.test(t)) return 404
+    if (RATE_LIMIT.test(t)) return 429
+    return 0
+  }
   if (MODEL_UNSERVED.test(t)) return 404
   if (RATE_LIMIT.test(t)) return 429
   return 0
@@ -127,15 +188,28 @@ const REASON = {
 }
 
 /**
+ * 这条请求能不能原样再发一次 —— 只有可重放的 body 才行。
+ *
+ * magpie 递进来的 body 正常是 SDK 序列化好的字符串（`JSON.stringify` 的结果）；
+ * 万一哪天变成 ReadableStream，它读一次就空了，重发出去的是半个请求，所以宁可不重发。
+ */
+export function replayableBody(init) {
+  const body = init?.body
+  if (body == null) return true
+  return typeof body === "string" || body instanceof Uint8Array || body instanceof ArrayBuffer
+}
+
+/**
  * 拦截上游响应：只把 400/422 里的「钱 / 渠道 / 模型 / 限流」翻译成 magpie 认的状态码，
  * 其余响应（含所有 2xx 流式响应）**原对象**返回 —— 绝不读干流。
  *
- * 用法就是 loader 的 `fetch` 包装；也可以直接拿去测。
+ * `opts.resend` 给了就在「渠道拒了这条请求」时先重问一次（只一次），见文件顶部。
  *
  * @param {Response} res
+ * @param {{ resend?: () => Promise<Response> }} [opts]
  * @returns {Promise<Response>}
  */
-export async function rewriteRefusal(res) {
+export async function rewriteRefusal(res, opts = {}) {
   const status = res?.status
   if (status !== 400 && status !== 422) return res
   let text
@@ -145,6 +219,30 @@ export async function rewriteRefusal(res) {
     text = await res.clone().text()
   } catch {
     return res
+  }
+  if (typeof opts.resend === "function" && relayRefusedRequest(text)) {
+    // 渠道把这条请求退了：先按原样再问一次（落到另一条路上就过了）。只一发，不循环。
+    let again = null
+    try {
+      again = await opts.resend()
+    } catch {
+      again = null // 重问自己失败（abort / 网络）就当没问过，按下面的判据走
+    }
+    if (again?.ok) {
+      // 原来那条 4xx 的响应不再要了：不取消它，连接会一直挂在池子里
+      try {
+        await res.body?.cancel?.()
+      } catch {
+        /* 读完了就取消不了，忽略 */
+      }
+      return again
+    }
+    // 重问拿到的响应不要了：不取消的话这条连接会一直挂在池子里
+    try {
+      await again?.body?.cancel?.()
+    } catch {
+      /* 已经读过就取消不了，忽略 */
+    }
   }
   const mapped = classifyRefusal(status, text)
   if (!mapped) return res
