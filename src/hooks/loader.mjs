@@ -13,9 +13,11 @@
 // ⚠ 这里**不改请求**：不改 body、不改 Authorization、不加头 —— magpie 递进来的
 //   `input`/`init`（url + 已经带好 Bearer 的 headers + body + signal）原样转交。
 //   也不读任何非 400/422 的响应体（200 是 SSE 干流，读一下就废了）。
+//   唯一的例外是「渠道拒了这条请求」时把**同一条请求原样再发一次**（一次，不循环；
+//   body 不是可重放的字符串就不发）—— 见 src/status.mjs 顶部 issue #35 那段。
 
 import { BASE } from "../context.mjs"
-import { rewriteRefusal } from "../status.mjs"
+import { replayableBody, rewriteRefusal } from "../status.mjs"
 import { AIPY_UA } from "../ua.mjs"
 
 export function makeLoader(c) {
@@ -35,7 +37,9 @@ export function makeLoader(c) {
       },
       async fetch(input, init) {
         const res = await fetch(input, init)
-        return rewriteRefusal(res)
+        return rewriteRefusal(res, {
+          resend: replayableBody(init) ? () => fetch(input, init) : undefined,
+        })
       },
     }
   }

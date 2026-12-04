@@ -149,12 +149,20 @@ test("loader: oauth 用 apiKey，api 类型用 key", async () => {
 
 // ── 上游 400 的翻译（详见 src/status.mjs 顶部与 tests/error-classify.mjs） ──
 
-test("status: 渠道坏了（bad response status code）→ 502，钱 → 402，模型 → 404", () => {
-  const channel = '{"error":{"code":"bad_response_status_code","message":"bad response status code 400 (request id: 1). 出错了！"}}'
-  assert.equal(classifyRefusal(400, channel), 502)
+test("status: 渠道自己挂了（内层 5xx）→ 502，钱 → 402，模型 → 404，限流 → 429", () => {
+  const channelDead = '{"error":{"code":"bad_response_status_code","message":"bad response status code 502 (request id: 1). 出错了！"}}'
+  assert.equal(classifyRefusal(400, channelDead), 502)
   assert.equal(classifyRefusal(400, "您的灵石余额不足，请充值"), 402)
   assert.equal(classifyRefusal(400, "模型 deepseek-flash 不存在或未开通"), 404)
   assert.equal(classifyRefusal(422, "每分钟最多请求 60 次"), 429)
+})
+
+test("status: 渠道拒了这条请求（内层 4xx）原样放行 —— 不休息、不无效换号（issue #35）", () => {
+  const channelRefused =
+    '{"error":{"code":"bad_response_status_code","message":"bad response status code 400 (request id: 1). 出错了！"}}'
+  assert.equal(classifyRefusal(400, channelRefused), 0)
+  assert.equal(classifyRefusal(422, '{"error":{"message":"bad response status code 422"}}'), 0)
+  assert.equal(classifyRefusal(400, '{"error":{"code":"bad_response_status_code"}}'), 502, "认不出数字仍按渠道故障")
 })
 
 test("status: 请求格式错误 / 上下文过长 / 非 400·422 一律不动", () => {
@@ -183,7 +191,7 @@ test("status: 不改写的响应原对象返回，且不读它的 body", async (
 })
 
 test("status: 改写的响应保住原文，摘掉 content-length", async () => {
-  const text = '{"error":{"code":"bad_response_status_code","message":"bad response status code 400"}}'
+  const text = '{"error":{"code":"bad_response_status_code","message":"bad response status code 503"}}'
   const res = await rewriteRefusal(
     new Response(text, { status: 400, headers: { "content-length": String(text.length) } }),
   )
@@ -191,6 +199,15 @@ test("status: 改写的响应保住原文，摘掉 content-length", async () => 
   assert.equal(await res.text(), text)
   assert.equal(res.headers.get("content-length"), null)
   assert.equal(res.headers.get("x-trustoken-vendor-status"), "400")
+})
+
+test("status: 渠道 4xx 那档不改写 —— 原对象返回，上游原文一个字不动", async () => {
+  const text = '{"error":{"code":"bad_response_status_code","message":"bad response status code 400"}}'
+  const first = new Response(text, { status: 400 })
+  const res = await rewriteRefusal(first)
+  assert.equal(res, first)
+  assert.equal(res.status, 400)
+  assert.equal(await res.text(), text)
 })
 
 test("plugin: 装配出来的 loader 带 fetch（不带的话 400 又没人翻译了）", async () => {

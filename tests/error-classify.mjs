@@ -3,21 +3,29 @@
 //   node tests/error-classify.mjs
 //
 // 为什么这条要单独钉（实测出处见 src/status.mjs 顶部）：
-//   trustoken（AiPy）的渠道坏了的时候用 400 + "bad response status code 400" 回话；
+//   trustoken（AiPy）的渠道坏了的时候用 400 + "bad response status code N" 回话；
 //   magpie 的 retryable() 对 400 只认 quotaWords / unservedWords / shapeWords 那几组词，
 //   这句话一个都不命中 ⇒ 不换号，400 直接摔给 DSH 把会话打断（2026-10-30 01:31–01:41 实测 4 次）。
 //   插件侧的修法只有一层：把 400 按语义翻译成 402 / 502 / 404 / 429。
 //
 //   翻译必须**只**命中该命中的那一类，且绝不能读非 400/422 的响应体（200 是 SSE 干流）。
 //
+//   issue #35 之后的关键区分：`bad response status code N` 里的 N 是**渠道自己**回的状态码。
+//   N 是 5xx 才是渠道挂了（→ 502，换号 + 短 backoff）；N 是 4xx 说明那一路渠道读得懂请求
+//   但拒了它（参数/请求侧的事）—— 译成 502 会让同一条请求把组里每个号都休息一遍，
+//   而 agent 根本看不到真实错因。所以 4xx 这一档：先原样重问一次，仍不行就原样放行。
+//
 // 下面每条 errorFixture 里的 message 都是本机实测原文（2026-10-30，api.trustoken.cn）。
 
 import assert from "node:assert/strict"
 import {
   classifyRefusal,
+  innerChannelStatus,
   isChannelDown,
   isModelUnserved,
   isMoneyRefusal,
+  relayRefusedRequest,
+  replayableBody,
   rewriteRefusal,
 } from "../src/status.mjs"
 import { makeLoader } from "../src/hooks/loader.mjs"
@@ -49,7 +57,7 @@ async function checkAsync(name, fn) {
 
 // ── 实测报文（原文照抄，只把 request id 留着当证据） ────────────────────
 
-/** ① 主人遇到的那条：渠道自己坏了 —— 2026-10-30 01:31:42 实回 */
+/** ① 主人遇到的那条：渠道把**这条请求**退了（内层 400，issue #35 同款）—— 2026-10-30 01:31:42 实回 */
 const CHANNEL_400 = JSON.stringify({
   error: {
     code: "bad_response_status_code",
@@ -57,6 +65,18 @@ const CHANNEL_400 = JSON.stringify({
       "bad response status code 400 (request id: 20261030013142252178529samnEl6F). " +
       "出错了！若无法解决，可加入官方群寻求帮助（ https://www.aipyaipy.com/about.html ）或者新建全新任务重试。",
     param: "400",
+    type: "new_api_error",
+  },
+})
+
+/** ①b 渠道自己挂了（内层 5xx）—— 同款措辞，只有那个数字不同 */
+const CHANNEL_502 = JSON.stringify({
+  error: {
+    code: "bad_response_status_code",
+    message:
+      "bad response status code 502 (request id: 20261030013142252178529samnEl6F). " +
+      "出错了！若无法解决，可加入官方群寻求帮助（ https://www.aipyaipy.com/about.html ）或者新建全新任务重试。",
+    param: "502",
     type: "new_api_error",
   },
 })
@@ -119,14 +139,51 @@ function countedResponse(status, body) {
 
 console.log("classifyRefusal —— 纯函数判据")
 
-check("渠道坏了（主人的那条实测报文）→ 502", () => {
-  assert.equal(classifyRefusal(400, CHANNEL_400), 502)
+check("渠道自己挂了（内层 502）→ 502", () => {
+  assert.equal(classifyRefusal(400, CHANNEL_502), 502)
 })
-check("bad_response_status_code 这个 code 也认 → 502", () => {
+check("渠道把这条请求退了（内层 400，issue #35）→ 原样放行，不休息、不换号", () => {
+  assert.equal(classifyRefusal(400, CHANNEL_400), 0)
+})
+check("渠道只给了 code、没给数字 → 认不出，仍按渠道故障 → 502", () => {
   assert.equal(classifyRefusal(422, '{"error":{"code":"bad_response_status_code"}}'), 502)
 })
 check("无可用渠道 → 502", () => {
   assert.equal(classifyRefusal(400, '{"error":{"message":"当前分组无可用渠道，请稍后再试"}}'), 502)
+})
+check("内层 401 / 403（那一路凭据坏了）→ 502，绝不发 401 把账号停掉", () => {
+  for (const n of [401, 403]) {
+    const body = `{"error":{"message":"bad response status code ${n}"}}`
+    assert.equal(classifyRefusal(400, body), 502, `${n} 应算渠道故障`)
+  }
+})
+check("内层 429 → 429；内层 404 → 404", () => {
+  assert.equal(classifyRefusal(400, '{"error":{"message":"bad response status code 429"}}'), 429)
+  assert.equal(classifyRefusal(400, '{"error":{"message":"bad response status code 404"}}'), 404)
+})
+check("innerChannelStatus：把渠道自己的状态码抠出来，认不出就是 0", () => {
+  assert.equal(innerChannelStatus(CHANNEL_400), 400)
+  assert.equal(innerChannelStatus(CHANNEL_502), 502)
+  assert.equal(innerChannelStatus('{"error":{"code":"bad_response_status_code"}}'), 0)
+  assert.equal(innerChannelStatus("当前分组无可用渠道"), 0)
+  assert.equal(innerChannelStatus("bad response status code 302"), 0, "3xx 不算状态码")
+})
+check("relayRefusedRequest：只认「渠道拒了这条请求」，其余各归各档", () => {
+  assert.equal(relayRefusedRequest(CHANNEL_400), true)
+  assert.equal(relayRefusedRequest(CHANNEL_502), false, "渠道挂了不是请求的事")
+  assert.equal(relayRefusedRequest('{"error":{"message":"bad response status code 401"}}'), false)
+  assert.equal(relayRefusedRequest('{"error":{"message":"bad response status code 429"}}'), false)
+  assert.equal(relayRefusedRequest(BAD_REQUEST_400), false, "没走渠道包装的请求错误不归这档")
+  assert.equal(
+    relayRefusedRequest('{"error":{"message":"bad response status code 400, max_tokens 超出上下文"}}'),
+    false,
+    "上下文过长必须留给 agent 去压缩",
+  )
+  assert.equal(
+    relayRefusedRequest('{"error":{"message":"bad response status code 400, 您的额度已用完"}}'),
+    false,
+    "钱的问题归 402",
+  )
 })
 check("灵石不足 → 402", () => {
   assert.equal(classifyRefusal(400, '{"error":{"message":"您的灵石余额不足，请充值后重试"}}'), 402)
@@ -198,15 +255,86 @@ check("isMoneyRefusal / isChannelDown / isModelUnserved 各认各的", () => {
 
 console.log("\nrewriteRefusal —— Response 层")
 
-await checkAsync("渠道 400 → 502，body 逐字保留，content-length/encoding 被摘掉", async () => {
+await checkAsync("渠道回 4xx：原样返回**同一个** Response（不再改 502）", async () => {
   const src = response(400, CHANNEL_400, { "content-length": String(CHANNEL_400.length), "x-upstream": "x" })
+  const out = await rewriteRefusal(src)
+  assert.equal(out, src)
+  assert.equal(out.status, 400)
+  assert.equal(out.headers.get("x-upstream"), "x", "上游别的头照旧")
+  assert.equal(await out.text(), CHANNEL_400, "上游原文一个字都不改")
+})
+
+await checkAsync("渠道自己挂了（5xx）→ 502，body 逐字保留，content-length/encoding 被摘掉", async () => {
+  const src = response(400, CHANNEL_502, { "content-length": String(CHANNEL_502.length), "x-upstream": "x" })
   const out = await rewriteRefusal(src)
   assert.equal(out.status, 502)
   assert.equal(out.statusText, "Bad Gateway")
-  assert.equal(await out.text(), CHANNEL_400)
+  assert.equal(await out.text(), CHANNEL_502)
   assert.equal(out.headers.get("content-length"), null)
   assert.equal(out.headers.get("x-upstream"), "x", "上游别的头照旧")
   assert.equal(out.headers.get("x-trustoken-vendor-status"), "400")
+})
+
+await checkAsync("渠道回 4xx 时先原样重问一次：第二次成功就直接交出去", async () => {
+  const ok = response(200, '{"ok":true}')
+  let calls = 0
+  const out = await rewriteRefusal(response(400, CHANNEL_400), {
+    resend: async () => {
+      calls++
+      return ok
+    },
+  })
+  assert.equal(calls, 1, "只重问一次")
+  assert.equal(out, ok)
+})
+
+await checkAsync("重问还是 4xx：交回上游原文，只问两次，绝不循环", async () => {
+  const src = response(400, CHANNEL_400)
+  let calls = 0
+  const out = await rewriteRefusal(src, {
+    resend: async () => {
+      calls++
+      return response(400, CHANNEL_400)
+    },
+  })
+  assert.equal(calls, 1)
+  assert.equal(out, src)
+  assert.equal(await out.text(), CHANNEL_400)
+})
+
+await checkAsync("重问自己抛错（abort / 断网）不吞响应：仍按判据走", async () => {
+  const src = response(400, CHANNEL_400)
+  const out = await rewriteRefusal(src, {
+    resend: async () => {
+      throw new TypeError("aborted")
+    },
+  })
+  assert.equal(out, src)
+})
+
+await checkAsync("钱 / 模型 / 限流 / 渠道 5xx 不走「重问」那一档", async () => {
+  for (const body of [
+    "您的灵石余额不足，请充值",
+    "模型 xxx 不存在",
+    "请求过于频繁，每分钟最多 60 次",
+    CHANNEL_502,
+  ]) {
+    let calls = 0
+    await rewriteRefusal(response(400, body), {
+      resend: async () => {
+        calls++
+        return response(200, "{}")
+      },
+    })
+    assert.equal(calls, 0, `不该重问：${body.slice(0, 24)}`)
+  }
+})
+
+check("replayableBody：字符串 / 字节可重放，流不行", () => {
+  assert.equal(replayableBody(undefined), true, "没 body 的请求（如 GET /v1/models）")
+  assert.equal(replayableBody({ body: '{"model":"x"}' }), true)
+  assert.equal(replayableBody({ body: new TextEncoder().encode("{}") }), true)
+  assert.equal(replayableBody({ body: new ReadableStream() }), false, "流读一次就空了")
 })
 
 await checkAsync("钱 400 → 402；模型 400 → 404；限流 400 → 429", async () => {
@@ -262,21 +390,50 @@ console.log("\nloader.fetch —— 接进插件")
 
 const ORIG = globalThis.fetch
 
-await checkAsync("loader 返回了 fetch，且请求原样转交（不改 body / 不改 Authorization）", async () => {
-  let seen = null
+await checkAsync("loader 返回了 fetch，请求原样转交（不改 body / 不改 Authorization），且 4xx 会重问一次", async () => {
+  const seen = []
+  const okRes = response(200, '{"ok":true}')
   globalThis.fetch = async (input, init) => {
-    seen = { input, init }
-    return response(400, CHANNEL_400)
+    seen.push({ input, init })
+    return seen.length === 1 ? response(400, CHANNEL_400) : okRes
   }
   const l = await makeLoader({ PROVIDER: "trustoken" })(async () => ({ type: "api", key: "Uayl-test" }))
   assert.equal(typeof l.fetch, "function")
   const init = { method: "POST", headers: { authorization: "Bearer Uayl-test" }, body: '{"model":"deepseek-flash"}' }
   const out = await l.fetch("https://api.trustoken.cn/v1/chat/completions", init)
-  assert.equal(out.status, 502)
-  assert.equal(seen.input, "https://api.trustoken.cn/v1/chat/completions")
-  assert.equal(seen.init, init)
-  assert.equal(seen.init.headers.authorization, "Bearer Uayl-test")
-  assert.equal(seen.init.body, '{"model":"deepseek-flash"}')
+  assert.equal(out, okRes, "渠道回 4xx 时，重问成功就直接用它的回答")
+  assert.equal(seen.length, 2, "只重问一次")
+  for (const s of seen) {
+    assert.equal(s.input, "https://api.trustoken.cn/v1/chat/completions")
+    assert.equal(s.init, init, "原样的 init，不重建")
+  }
+  assert.equal(init.headers.authorization, "Bearer Uayl-test")
+  assert.equal(init.body, '{"model":"deepseek-flash"}')
+})
+
+await checkAsync("loader：4xx 重问还是 4xx → 交回上游 400 原文，不改成 502", async () => {
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    return response(400, CHANNEL_400)
+  }
+  const l = await makeLoader({})(async () => ({ type: "oauth", apiKey: "Uayl-test" }))
+  const out = await l.fetch("https://api.trustoken.cn/v1/chat/completions", { body: "{}" })
+  assert.equal(calls, 2)
+  assert.equal(out.status, 400)
+  assert.equal(await out.text(), CHANNEL_400)
+})
+
+await checkAsync("loader：body 是流就不重问（重放不了）", async () => {
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    return response(400, CHANNEL_400)
+  }
+  const l = await makeLoader({})(async () => ({ type: "oauth", apiKey: "Uayl-test" }))
+  const out = await l.fetch("https://api.trustoken.cn/v1/chat/completions", { body: new ReadableStream() })
+  assert.equal(calls, 1)
+  assert.equal(out.status, 400)
 })
 
 await checkAsync("上游正常时 loader.fetch 不碰响应（同一个对象出去）", async () => {
